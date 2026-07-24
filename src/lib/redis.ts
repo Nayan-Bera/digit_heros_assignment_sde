@@ -1,61 +1,74 @@
-import Redis from "ioredis";
+import Redis, { RedisOptions } from "ioredis";
 import { env } from "../config/env";
 import { logger } from "./logger";
 
-class RedisClientManager {
-  private client: Redis | null = null;
+declare global {
+  // eslint-disable-next-line no-var
+  var __redisClient: Redis | undefined;
+}
 
+class RedisClientManager {
   public getClient(): Redis | null {
-    if (this.client) {
-      return this.client;
+    if (globalThis.__redisClient) {
+      return globalThis.__redisClient;
     }
 
     try {
-      this.client = new Redis(env.REDIS_URL, {
+      const isTls = env.REDIS_URL.startsWith("rediss://");
+
+      const options: RedisOptions = {
         maxRetriesPerRequest: 3,
-        connectTimeout: 5000,
-        enableOfflineQueue: true, // Allow ioredis to queue commands briefly while establishing TCP socket
+        connectTimeout: 10000,
+        enableOfflineQueue: true,
         retryStrategy(times) {
           if (times > 5) {
-            return null; // stop retrying after 5 attempts
+            return null; // Stop retrying after 5 failed attempts
           }
           return Math.min(times * 200, 1000);
         },
-      });
+      };
 
-      this.client.on("connect", () => {
+      // Support TLS/SSL connections for Cloud Redis providers (Upstash, Render, Railway, Redis Cloud)
+      if (isTls) {
+        options.tls = {
+          rejectUnauthorized: false,
+        };
+      }
+
+      const client = new Redis(env.REDIS_URL, options);
+
+      client.on("connect", () => {
         logger.info("Redis connected successfully");
       });
 
-      this.client.on("ready", () => {
+      client.on("ready", () => {
         logger.info("Redis client ready");
       });
 
-      this.client.on("error", (err) => {
+      client.on("error", (err) => {
         logger.warn({ err: err.message }, "Redis connection warning/error");
       });
 
-      this.client.on("end", () => {
+      client.on("end", () => {
         logger.warn("Redis connection closed");
       });
 
-      return this.client;
+      globalThis.__redisClient = client;
+      return client;
     } catch (err) {
       logger.error({ err }, "Failed to initialize Redis client");
-      this.client = null;
+      globalThis.__redisClient = undefined;
       return null;
     }
   }
 
   public async getStatus(): Promise<"connected" | "disconnected"> {
-    if (!this.client) {
+    const client = this.getClient();
+    if (!client) {
       return "disconnected";
     }
     try {
-      if (this.client.status !== "ready" && this.client.status !== "connect") {
-        return "disconnected";
-      }
-      const ping = await this.client.ping();
+      const ping = await client.ping();
       return ping === "PONG" ? "connected" : "disconnected";
     } catch {
       return "disconnected";
@@ -63,9 +76,9 @@ class RedisClientManager {
   }
 
   public async disconnect(): Promise<void> {
-    if (this.client) {
-      await this.client.quit();
-      this.client = null;
+    if (globalThis.__redisClient) {
+      await globalThis.__redisClient.quit();
+      globalThis.__redisClient = undefined;
     }
   }
 }
